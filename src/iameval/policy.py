@@ -48,18 +48,17 @@ _NUMERIC = {
     "NumericGreaterThan": operator.gt,
     "NumericGreaterThanEquals": operator.ge,
 }
+_VARIABLE_RE = re.compile(r"\$\{([^}]+)\}")
+_BOOL_VALUES = frozenset({"true", "false"})
 
 
 def _reject(reason: str) -> Dict[str, Any]:
     return {"ok": False, "reason": reason}
 
 
-def _reject_request(reason: str, document: Any) -> Dict[str, Any]:
-    """Build a denial, keeping the policy identifier for support tickets."""
-    detail = ""
-    if isinstance(document, Mapping):
-        detail = str(document.get("Id") or "")
-    return {"decision": "deny", "reason": reason, "detail": detail}
+def _deny(reason: str) -> Dict[str, Any]:
+    """A denial carries only the decision and a reason code, never policy data."""
+    return {"decision": "deny", "reason": reason}
 
 
 def _paths(value: Any) -> Optional[List[str]]:
@@ -74,6 +73,17 @@ def _paths(value: Any) -> Optional[List[str]]:
             items.append(entry)
         return items
     return None
+
+
+def _is_str_set(value: Any) -> bool:
+    """A condition value must be a string or a non-empty list of strings."""
+    if isinstance(value, str):
+        return True
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) > 0
+        and all(isinstance(entry, str) for entry in value)
+    )
 
 
 def parse_policy(doc: Any) -> Dict[str, Any]:
@@ -127,8 +137,14 @@ def parse_policy(doc: Any) -> Dict[str, Any]:
         if not isinstance(condition, Mapping):
             return _reject("condition-type")
         for operator_name, block in condition.items():
+            # Operator names are case sensitive and must be supported verbatim.
+            if not isinstance(operator_name, str) or operator_name not in _OPERATORS:
+                return _reject("invalid-operator")
             if not isinstance(block, Mapping):
                 return _reject("condition-type")
+            for expected in block.values():
+                if not _is_str_set(expected):
+                    return _reject("condition-type")
         normalised.append(
             {
                 "sid": sid,
@@ -144,7 +160,7 @@ def parse_policy(doc: Any) -> Dict[str, Any]:
 
 
 def _glob_match(pattern: str, text: str) -> bool:
-    """Match a whole string with ``*`` and ``?`` wildcards."""
+    """Match a whole string with ``*`` and ``?`` wildcards (case sensitive)."""
     pieces = []
     for character in pattern:
         if character == "*":
@@ -157,8 +173,22 @@ def _glob_match(pattern: str, text: str) -> bool:
 
 
 def _expand_variables(text: str, context: Mapping[str, Any]) -> Optional[str]:
-    """Replace ``${key}`` references with context values."""
-    return text
+    """Replace ``${key}`` references with context values.
+
+    Returns ``None`` when a referenced key is absent from the context so the
+    caller can fail the whole evaluation closed.
+    """
+
+    def replace(match: "re.Match[str]") -> str:
+        key = match.group(1)
+        if key not in context:
+            raise KeyError(key)
+        return str(context[key])
+
+    try:
+        return _VARIABLE_RE.sub(replace, text)
+    except KeyError:
+        return None
 
 
 def _context_values(context: Mapping[str, Any], key: str) -> Optional[List[str]]:
@@ -170,37 +200,27 @@ def _context_values(context: Mapping[str, Any], key: str) -> Optional[List[str]]
     return [str(value)]
 
 
-def _expected_values(raw: Any, context: Mapping[str, Any]) -> Optional[List[str]]:
-    items = raw if isinstance(raw, (list, tuple)) else [raw]
-    values: List[str] = []
-    for item in items:
-        expanded = _expand_variables(str(item), context)
-        if expanded is None:
-            return None
-        values.append(expanded)
-    return values
-
-
-def _canonical_operator(name: Any) -> Optional[str]:
-    """Return the operator spelled as declared, whatever the caller's casing."""
-    lowered = str(name).lower()
-    for entry in _OPERATORS:
-        if entry.lower() == lowered:
-            return entry
-    return None
-
-
 def _check_operator(name: str, key: str, expected: Any, context: Mapping[str, Any]) -> str:
-    wanted = _expected_values(expected, context)
-    if wanted is None:
-        return "missing-variable"
+    if not _is_str_set(expected):
+        return "condition-type"
+    wanted: List[str] = []
+    raw_items = expected if isinstance(expected, (list, tuple)) else [expected]
+    for item in raw_items:
+        expanded = _expand_variables(item, context)
+        if expanded is None:
+            return "missing-variable"
+        wanted.append(expanded)
     present = _context_values(context, key)
     if name == "Null":
-        want_absent = str(wanted[0]).lower() == "true"
+        # Only the Null operator reasons about key presence.
+        if any(value.lower() not in _BOOL_VALUES for value in wanted):
+            return "invalid-condition"
+        want_absent = wanted[0].lower() == "true"
         if want_absent:
             return "ok" if present is None else "condition-failed"
         return "ok" if present is not None else "condition-failed"
     if present is None:
+        # A missing ordinary condition key makes the condition unsatisfied.
         return "condition-failed"
     if name in ("StringEquals", "StringNotEquals"):
         hit = any(value == candidate for value in present for candidate in wanted)
@@ -233,13 +253,13 @@ def check_condition(cond: Any, ctx: Optional[Mapping[str, Any]] = None) -> Dict[
     if not isinstance(cond, Mapping):
         return {"ok": False, "reason": "condition-type"}
     for name, block in cond.items():
-        canonical = _canonical_operator(name)
-        if canonical is None:
-            continue
+        # Exact, case-sensitive operator spelling; unknown names fail closed.
+        if not isinstance(name, str) or name not in _OPERATORS:
+            return {"ok": False, "reason": "invalid-operator"}
         if not isinstance(block, Mapping):
             return {"ok": False, "reason": "condition-type"}
         for key, expected in block.items():
-            verdict = _check_operator(canonical, str(key), expected, context)
+            verdict = _check_operator(name, str(key), expected, context)
             if verdict != "ok":
                 return {"ok": False, "reason": verdict}
     return {"ok": True, "reason": "ok"}
@@ -258,15 +278,35 @@ def expand_action(action: Any) -> Dict[str, Any]:
     return {"service": service, "action": verb, "wildcard": "*" in verb or "?" in verb}
 
 
+def _split_action(text: str) -> Tuple[Optional[str], str]:
+    if ":" in text:
+        service, _, verb = text.partition(":")
+        return service, verb
+    return None, text
+
+
 def _action_matches(pattern: str, action: str) -> bool:
-    text = str(pattern).lower()
-    if "*" in text or "?" in text:
+    """Match an action selector against a request action.
+
+    Both sides are case insensitive.  A bare ``*`` matches any action; otherwise
+    the service segment and verb segment are matched separately so wildcards can
+    never cross the service boundary.
+    """
+    pat = str(pattern).strip().lower()
+    act = str(action).strip().lower()
+    if pat == "*":
         return True
-    return text == str(action).lower()
+    pat_service, pat_verb = _split_action(pat)
+    act_service, act_verb = _split_action(act)
+    if pat_service is not None:
+        if act_service is None or not _glob_match(pat_service, act_service):
+            return False
+    return _glob_match(pat_verb, act_verb)
 
 
 def _resource_matches(pattern: str, resource: str) -> bool:
-    return _glob_match(pattern.rsplit(":", 1)[-1], resource.rsplit(":", 1)[-1])
+    """Match the full ARN string (case sensitive); ``*`` spans any segment."""
+    return _glob_match(pattern, resource)
 
 
 def _statement_applies(
@@ -275,17 +315,16 @@ def _statement_applies(
     resource: str,
     context: Mapping[str, Any],
 ) -> Tuple[bool, Optional[str]]:
-    patterns = (
-        statement["actions"]
-        if statement["actions"] is not None
-        else statement["not_actions"]
-    )
-    if not any(_action_matches(pattern, action) for pattern in patterns):
-        return False, None
-    resources = statement["resources"]
-    if resources is not None:
+    if statement["actions"] is not None:
+        if not any(_action_matches(pattern, action) for pattern in statement["actions"]):
+            return False, None
+    else:
+        # NotAction: the statement applies to every action not listed.
+        if any(_action_matches(pattern, action) for pattern in statement["not_actions"]):
+            return False, None
+    if statement["resources"] is not None:
         matched = False
-        for pattern in resources:
+        for pattern in statement["resources"]:
             expanded = _expand_variables(pattern, context)
             if expanded is None:
                 return False, "missing-variable"
@@ -295,6 +334,7 @@ def _statement_applies(
         if not matched:
             return False, None
     else:
+        # NotResource: the statement applies to every resource not listed.
         for pattern in statement["not_resources"]:
             expanded = _expand_variables(pattern, context)
             if expanded is None:
@@ -319,50 +359,46 @@ def evaluate(
     """Decide one request against a list of policy documents."""
     context = dict(ctx or {})
     if not isinstance(request, Mapping):
-        return {"decision": "deny", "reason": "invalid-request"}
+        return _deny("invalid-request")
     action = request.get("action")
     resource = request.get("resource")
     if not isinstance(action, str) or not action:
-        return {"decision": "deny", "reason": "invalid-request"}
+        return _deny("invalid-request")
     if not isinstance(resource, str) or not resource:
-        return {"decision": "deny", "reason": "invalid-request"}
-    parsed: List[Tuple[Any, Dict[str, Any]]] = []
+        return _deny("invalid-request")
+    any_allow = False
     for document in policies or ():
         policy = parse_policy(document)
         if not policy["ok"]:
-            return _reject_request(policy["reason"], document)
-        parsed.append((document, policy))
-    any_allow = False
-    any_deny = False
-    for document, policy in parsed:
-        any_deny = False
+            return _deny(policy["reason"])
         for statement in policy["statements"]:
             applies, problem = _statement_applies(statement, action, resource, context)
             if problem is not None:
-                return _reject_request(problem, document)
+                # Unresolvable policy data always fails closed.
+                return _deny(problem)
             if not applies:
                 continue
             if statement["effect"] == "Deny":
-                any_deny = True
-            else:
-                any_allow = True
-    if any_deny and not any_allow:
-        return {"decision": "deny", "reason": "explicit-deny"}
+                # Any matching deny decides immediately, ahead of every allow.
+                return _deny("explicit-deny")
+            any_allow = True
     if any_allow:
         return {"decision": "allow", "reason": "explicit-allow"}
-    return {"decision": "deny", "reason": "implicit-deny"}
+    return _deny("implicit-deny")
 
 
 def batch_evaluate(items: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     """Evaluate several requests, each with its own policies and context."""
     results: List[Dict[str, Any]] = []
-    context = dict((items[0].get("ctx") if items else {}) or {})
-    for item in items:
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            results.append(_deny("invalid-request"))
+            continue
         results.append(
             evaluate(
                 item.get("request"),
                 item.get("policies") or (),
-                context,
+                item.get("ctx"),
             )
         )
     return results
